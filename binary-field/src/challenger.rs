@@ -345,11 +345,10 @@ fn blake3_transcript<Inner: Any>(inner: &Inner) -> Option<&HashChallenger<u8, Bl
 /// the transcript is a Blake3 hash challenger: a candidate's digest is
 /// this state continued with the candidate's bytes, which is what the
 /// transcript computes when it observes the candidate and samples.
-fn blake3_pending<Inner: Any>(inner: &Inner) -> Option<blake3::Hasher> {
-    let transcript = blake3_transcript(inner)?;
+fn blake3_pending(pending: &[u8]) -> blake3::Hasher {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(transcript.pending_input());
-    Some(hasher)
+    hasher.update(pending);
+    hasher
 }
 
 impl<F, Inner> GrindingChallenger for BinaryChallenger<F, Inner>
@@ -396,17 +395,28 @@ where
                 bits,
                 num_candidates,
             ))
-        } else if let Some(pending) = blake3_pending(&self.inner) {
-            smallest_witness(num_candidates, |window| {
-                window.into_par_iter().find_first(|&index| {
-                    let (bytes, len) = candidate_bytes::<F>(index);
-                    let mut hasher = pending.clone();
-                    hasher.update(&bytes[..len]);
-                    digest_passes(hasher.finalize().as_bytes(), bits)
+        } else if let Some(transcript) = blake3_transcript(&self.inner) {
+            let bytes = transcript.pending_input();
+            #[cfg(feature = "gpu-grind")]
+            let gpu_index = if F::NUM_BYTES == 16 && candidates_are_indices::<F>(num_candidates) {
+                crate::gpu_grind::search(bytes, bits, num_candidates)
+            } else {
+                None
+            };
+            #[cfg(not(feature = "gpu-grind"))]
+            let gpu_index = None;
+            candidate(gpu_index.unwrap_or_else(|| {
+                let pending = blake3_pending(bytes);
+                smallest_witness(num_candidates, |window| {
+                    window.into_par_iter().find_first(|&index| {
+                        let (bytes, len) = candidate_bytes::<F>(index);
+                        let mut hasher = pending.clone();
+                        hasher.update(&bytes[..len]);
+                        digest_passes(hasher.finalize().as_bytes(), bits)
+                    })
                 })
-            })
-            .map(candidate)
-            .expect("failed to find witness")
+                .expect("failed to find witness")
+            }))
         } else {
             let this = &*self;
             smallest_witness(num_candidates, |window| {
@@ -458,7 +468,7 @@ mod blake3_grind_tests {
             bytes[..4].copy_from_slice(&i.to_le_bytes());
             challenger.observe(BinaryField128::from_le_bytes(bytes));
         }
-        let pending = blake3_pending(&challenger.inner).expect("a Blake3 transcript");
+        let pending = blake3_pending(challenger.inner.pending_input());
         let started = std::time::Instant::now();
         let found = (0..u64::MAX)
             .into_par_iter()
@@ -504,7 +514,7 @@ mod blake3_grind_tests {
             bytes[..4].copy_from_slice(&i.to_le_bytes());
             challenger.observe(BinaryField128::from_le_bytes(bytes));
         }
-        let pending = blake3_pending(&challenger.inner).expect("a Blake3 transcript");
+        let pending = blake3_pending(challenger.inner.pending_input());
         let mut reference = challenger.clone();
         let witness = challenger.grind(12);
         assert!(reference.check_witness(12, witness));

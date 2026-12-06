@@ -133,4 +133,23 @@ AArch64 path explicitly:
 CARGO_TARGET_DIR=target/portable RUSTFLAGS="-C target-feature=-aes" cargo test -p p3-binary-field --release
 ```
 
+## CUDA grinding
+
+Enable the `gpu-grind` feature to use CUDA for Blake3 proof-of-work searches
+over `GF(2^128)`. Build the shared library from the repository root and set
+its build and runtime search paths. Set `CUDA_ARCH` to your GPU architecture.
+
+```sh
+export ZKM_GRIND_LIB_DIR="$PWD/target/gpu-grind"
+export LD_LIBRARY_PATH="$ZKM_GRIND_LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+mkdir -p "$ZKM_GRIND_LIB_DIR"
+nvcc -O3 -arch="${CUDA_ARCH:?set the CUDA architecture}" -Xcompiler -fPIC -shared \
+  -o "$ZKM_GRIND_LIB_DIR/libzkmgrind.so" binary-field/cuda/zkm_blake3_grind.cu
+```
+
+Set `ZKM_GPU_GRIND` to a comma-separated list of CUDA device indices.
+An unset or empty list uses the CPU. Grinds below `ZKM_GPU_GRIND_MIN_BITS`
+(default 20) also use the CPU. The CUDA search returns the same minimum
+witness as the CPU and the challenger checks it before using it.
+
 Part of [Plonky3](https://github.com/Plonky3/Plonky3), dual-licensed under MIT and Apache 2.0.
