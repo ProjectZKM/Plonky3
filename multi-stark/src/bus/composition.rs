@@ -12,9 +12,9 @@
 //! Projection is used only when those full-height tables fit within the generic path's first
 //! half-height fold. Other declarations read their committed columns or period vectors in place.
 //!
-//! The first challenge that binds one of its table's row variables folds it in half.
-//! A shorter table therefore stays in place while it is dormant.
-//! The fold is a half-height polynomial over the representation field.
+//! On the generic host path, Boolean columns stay packed through their first four active folds.
+//! They are then materialized at one sixteenth of the original height. Dense and periodic
+//! columns materialize at their first active fold. Dormant tables stay in place.
 //!
 //! The generic path keeps row selectors in closed form; affine projections absorb them.
 //!
@@ -259,7 +259,68 @@ impl<R: Field> ProjectedAir<R> {
     }
 }
 
-/// One source multilinear, read in place until one of its row variables is bound, then folded.
+/// Number of active folds before a packed column is materialized.
+const PACKED_COLUMN_FOLDS: usize = 4;
+/// Number of prefix assignments represented by one subset mask.
+const PREFIX_ASSIGNMENTS_PER_MASK: usize = u8::BITS as usize;
+
+/// Subset sums of the bound row-prefix weights, shared by an AIR's packed columns.
+struct PackedColumnFolds<R> {
+    challenges: Vec<R>,
+    subset_sums: Vec<Vec<R>>,
+}
+
+impl<R: Field> PackedColumnFolds<R> {
+    /// Start with no bound variables and no lookup tables.
+    fn new() -> Self {
+        Self {
+            challenges: Vec::new(),
+            subset_sums: Vec::new(),
+        }
+    }
+
+    /// Bind the next leading row variable and rebuild the subset sums of the prefix weights.
+    fn bind(&mut self, challenge: R) {
+        self.challenges.push(challenge);
+        self.subset_sums = Point::new(self.challenges.clone())
+            .equality_weights_msb()
+            .chunks(PREFIX_ASSIGNMENTS_PER_MASK)
+            .map(|weights| {
+                let mut sums = R::zero_vec(1 << weights.len());
+                for mask in 1..sums.len() {
+                    sums[mask] = sums[mask & (mask - 1)] + weights[mask.trailing_zeros() as usize];
+                }
+                sums
+            })
+            .collect();
+    }
+
+    /// Evaluate a packed column at `row` in the cube left after binding the prefix.
+    #[inline]
+    fn value<F: Field>(&self, column: ColumnView<'_, F>, row: usize) -> R {
+        let height = column.len() >> self.challenges.len();
+        self.subset_sums
+            .iter()
+            .enumerate()
+            .map(|(group, sums)| {
+                let start = group * PREFIX_ASSIGNMENTS_PER_MASK * height + row;
+                let assignments = sums.len().trailing_zeros();
+                let mut mask = 0;
+                for bit in 0..assignments as usize {
+                    mask |= usize::from(column.boolean_bit(start + bit * height).unwrap()) << bit;
+                }
+                sums[mask]
+            })
+            .sum()
+    }
+
+    /// Whether the next source update should materialize the packed columns.
+    fn materializes(&self) -> bool {
+        self.challenges.len() == PACKED_COLUMN_FOLDS
+    }
+}
+
+/// One source multilinear, kept in its original representation until materialized.
 enum Source<'a, F: Field, EF> {
     /// A committed column, decoding Boolean words where the table packs them.
     Committed(ColumnView<'a, F>),
@@ -272,12 +333,12 @@ enum Source<'a, F: Field, EF> {
         /// Rows of the table the column belongs to.
         height: usize,
     },
-    /// The column after one or more of its row variables are bound.
+    /// The materialized column after binding some of its row variables.
     Folded(Poly<EF>),
 }
 
 impl<F: Field, EF: Field + Algebra<F>> Source<'_, F, EF> {
-    /// The value at `row` of the current hypercube.
+    /// The value at `row` before any packed folds, or after the column is materialized.
     #[inline]
     fn at(&self, row: usize) -> EF {
         match self {
@@ -287,9 +348,25 @@ impl<F: Field, EF: Field + Algebra<F>> Source<'_, F, EF> {
         }
     }
 
-    /// The line through rows `row` and `row + half` of the current hypercube, at `node`.
+    /// The line through rows `row` and `row + half` at `node`, including any packed prefix folds.
     #[inline]
-    fn interpolate(&self, row: usize, half: usize, node: EF) -> EF {
+    fn interpolate(
+        &self,
+        row: usize,
+        half: usize,
+        node: EF,
+        packed_folds: Option<&PackedColumnFolds<EF>>,
+    ) -> EF {
+        if let (Self::Committed(column @ ColumnView::Boolean { .. }), Some(folds)) =
+            (self, packed_folds)
+        {
+            let low = folds.value(*column, row);
+            return if node == EF::ZERO {
+                low
+            } else {
+                low + (folds.value(*column, row + half) - low) * node
+            };
+        }
         // Every round transmits node zero. Read its endpoint without loading the
         // other row or multiplying the column difference by zero.
         if node == EF::ZERO {
@@ -319,22 +396,23 @@ impl<F: Field, EF: Field + Algebra<F>> Source<'_, F, EF> {
         }
     }
 
-    /// Binds the leading row variable, moving a column read in place into `EF`.
-    fn fold(&mut self, challenge: EF) {
+    /// Bind the leading row variable, materializing a packed column only at its last packed fold.
+    fn fold(&mut self, challenge: EF, packed_folds: Option<&PackedColumnFolds<EF>>) {
         let folded = match self {
             Self::Committed(column @ ColumnView::Boolean { .. }) => {
+                let folds = packed_folds.expect("packed columns share their AIR's prefix folds");
+                if !folds.materializes() {
+                    return;
+                }
                 let column = *column;
-                let half = column.len() / 2;
-                let lookup = [EF::ZERO, challenge, EF::ONE - challenge, EF::ONE];
-                Poly::new((0..half).into_par_iter().map_collect_min_task_bytes(
-                    2 * size_of::<F>() + size_of::<EF>(),
-                    |row| {
-                        let low = usize::from(column.boolean_bit(row).unwrap());
-                        let upper = row + half;
-                        let high = usize::from(column.boolean_bit(upper).unwrap());
-                        lookup[2 * low + high]
-                    },
-                ))
+                let height = column.len() >> PACKED_COLUMN_FOLDS;
+                Poly::new(
+                    (0..height)
+                        .into_par_iter()
+                        .map_collect_min_task_bytes(size_of::<EF>(), |row| {
+                            folds.value(column, row)
+                        }),
+                )
             }
             Self::Committed(column) => {
                 let column = *column;
@@ -392,6 +470,8 @@ struct AirState<'a, F: Field, R> {
     terms: Vec<CompositionTerm<R>>,
     /// Optional compact affine representation, grouped by exact activation expression.
     projected: Option<ProjectedAir<R>>,
+    /// Bound row prefix of generic packed columns, released when they materialize.
+    packed_folds: Option<PackedColumnFolds<R>>,
     /// Number of global prefix variables absent from this AIR table.
     unused_prefix: usize,
     /// Evaluation of the fixed all-one-vertex selector on bound prefix coordinates.
@@ -405,6 +485,39 @@ where
     F: Field,
     R: Field + Algebra<F>,
 {
+    /// Bind one active row variable, starting the packed prefix at the first active fold.
+    fn fold_sources(&mut self, challenge: R, first_active_fold: bool) {
+        if first_active_fold
+            && self
+                .main
+                .iter()
+                .chain(&self.preprocessed)
+                .any(|source| matches!(source, Source::Committed(ColumnView::Boolean { .. })))
+        {
+            self.packed_folds = Some(PackedColumnFolds::new());
+        }
+        if let Some(folds) = &mut self.packed_folds {
+            folds.bind(challenge);
+        }
+        for source in self
+            .main
+            .iter_mut()
+            .chain(&mut self.preprocessed)
+            .chain(&mut self.periodic)
+        {
+            source.fold(challenge, self.packed_folds.as_ref());
+        }
+        if self
+            .packed_folds
+            .as_ref()
+            .is_some_and(PackedColumnFolds::materializes)
+        {
+            self.packed_folds = None;
+        }
+        self.boundary.apply(challenge);
+        self.equality.fix_prefix_var_mut(challenge);
+    }
+
     /// Hand every term of this AIR to `device`, which reads the committed table it holds.
     ///
     /// # Panics
@@ -886,6 +999,7 @@ where
                         },
                         terms: Vec::new(),
                         projected: None,
+                        packed_folds: None,
                         unused_prefix: num_variables - share.row_variables,
                         prefix_evaluation: R::ONE,
                         public_values: public_values[air].to_vec(),
@@ -955,6 +1069,7 @@ where
     fn evaluate_air(&self, air: &AirState<'_, F, R>, node: R) -> R {
         debug_assert!(air.projected.is_none());
         let half = air.equality.as_slice().len() / 2;
+        let packed_folds = air.packed_folds.as_ref();
         // Slot placement is settled once per term, outside the row loop below.
         let factors = air
             .terms
@@ -990,14 +1105,14 @@ where
                 |(main, prep, periodic, scratch), row| {
                     // Unread columns keep their zero, which no planned expression names.
                     for (&index, source) in air.main_layout.0.iter().zip(&air.main) {
-                        main[index] = source.interpolate(row, half, node);
+                        main[index] = source.interpolate(row, half, node, packed_folds);
                     }
                     for (&index, source) in air.preprocessed_layout.0.iter().zip(&air.preprocessed)
                     {
-                        prep[index] = source.interpolate(row, half, node);
+                        prep[index] = source.interpolate(row, half, node, packed_folds);
                     }
                     for (&index, source) in air.periodic_layout.0.iter().zip(&air.periodic) {
-                        periodic[index] = source.interpolate(row, half, node);
+                        periodic[index] = source.interpolate(row, half, node, packed_folds);
                     }
                     let boundary = BoundaryEvals::from_row_with_prefix(row, half, prefix);
                     let evaluation = BusEvaluation {
@@ -1053,16 +1168,7 @@ where
                 // Keep the suffix normalized even when the accumulated prefix becomes zero.
                 air.equality.sum_prefix_var_mut();
             } else {
-                for source in air
-                    .main
-                    .iter_mut()
-                    .chain(&mut air.preprocessed)
-                    .chain(&mut air.periodic)
-                {
-                    source.fold(challenge);
-                }
-                air.boundary.apply(challenge);
-                air.equality.fix_prefix_var_mut(challenge);
+                air.fold_sources(challenge, self.round == air.unused_prefix);
             }
         }
         self.round += 1;
@@ -1163,13 +1269,13 @@ mod tests {
     use p3_matrix::dense::RowMajorMatrix;
     use p3_multilinear_util::poly::Poly;
     use p3_sumcheck::generic_degree::RoundPolyInterpolator;
-    use p3_sumcheck::layout::Table;
+    use p3_sumcheck::layout::{ColumnView, Table};
     use p3_util::log2_strict_usize;
     use rand::distr::{Distribution, StandardUniform};
     use rand::rngs::SmallRng;
     use rand::{RngExt, SeedableRng};
 
-    use super::Source;
+    use super::{PackedColumnFolds, Source};
     use crate::selectors::BoundaryEvals;
 
     struct TransitionBusAir;
@@ -1233,6 +1339,8 @@ mod tests {
         StandardUniform: Distribution<EF>,
     {
         let height = cells.len();
+        let mut packed_folds = matches!(source, Source::Committed(ColumnView::Boolean { .. }))
+            .then(PackedColumnFolds::new);
         // The line through rows `row` and `row + half` of a dense polynomial, at `node`.
         let line = |poly: &Poly<EF>, row: usize, node: EF| {
             let values = poly.as_slice();
@@ -1268,11 +1376,15 @@ mod tests {
 
         for round in 0..log2_strict_usize(height) {
             let half = height >> (round + 1);
+            let active_folds = packed_folds.as_ref().filter(|_| round > 0);
             for node in [EF::ZERO, EF::ONE, EF::interpolation_node(2), rng.random()] {
                 let mut at_node = prefix;
                 at_node.apply(node);
                 for row in 0..half {
-                    assert_eq!(source.interpolate(row, half, node), line(&dense, row, node));
+                    assert_eq!(
+                        source.interpolate(row, half, node, active_folds),
+                        line(&dense, row, node)
+                    );
                     assert_eq!(
                         selectors(BoundaryEvals::from_row_with_prefix(row, half, at_node)),
                         indicators.each_ref().map(|poly| line(poly, row, node))
@@ -1281,17 +1393,29 @@ mod tests {
             }
 
             let challenge: EF = rng.random();
-            source.fold(challenge);
+            if let Some(folds) = &mut packed_folds {
+                folds.bind(challenge);
+            }
+            source.fold(challenge, packed_folds.as_ref());
             dense.fix_prefix_var_mut(challenge);
             prefix.apply(challenge);
             for poly in &mut indicators {
                 poly.fix_prefix_var_mut(challenge);
             }
-            // Binding a variable leaves a challenge-field copy of only the surviving half.
-            let Source::Folded(folded) = &source else {
-                panic!("a bound column lives in the challenge field");
-            };
-            assert_eq!(folded.as_slice(), dense.as_slice());
+            if let Some(folds) = packed_folds.as_ref().filter(|folds| !folds.materializes()) {
+                let Source::Committed(column @ ColumnView::Boolean { .. }) = &source else {
+                    panic!("early packed folds do not materialize the column");
+                };
+                for row in 0..half {
+                    assert_eq!(folds.value(*column, row), dense.as_slice()[row]);
+                }
+            } else {
+                let Source::Folded(folded) = &source else {
+                    panic!("a materialized column lives in the representation field");
+                };
+                assert_eq!(folded.as_slice(), dense.as_slice());
+                packed_folds = None;
+            }
         }
     }
 

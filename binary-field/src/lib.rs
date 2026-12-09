@@ -2,6 +2,8 @@
 #![no_std]
 
 extern crate alloc;
+#[cfg(feature = "gpu-grind")]
+extern crate std;
 
 mod aes;
 mod bitslice;
@@ -14,6 +16,8 @@ mod extension;
 mod fold_rows;
 mod gf2;
 mod ghash;
+#[cfg(feature = "gpu-grind")]
+mod gpu_grind;
 mod linear;
 mod packed;
 mod poly192;
